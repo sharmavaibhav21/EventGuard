@@ -1,0 +1,4 @@
+# Only for real-video mode on a machine with enough CPU/GPU (not needed on EC2).
+# Install PyTorch for your CUDA version first if you have an NVIDIA GPU: https://pytorch.org/get-started/locally/
+opencv-python-headless==4.10.0.84
+ultralytics==8.2.48

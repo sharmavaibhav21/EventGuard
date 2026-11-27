@@ -1,0 +1,50 @@
+flowchart LR
+    subgraph Sources["Sources (ALL SIMULATED)"]
+        G[Gate simulator<br/>GATE_A, GATE_B]
+        F[Food-court simulator<br/>FOOD_1, FOOD_2]
+        P[Parking simulator<br/>PARK_N, PARK_S]
+        C[CV adapter<br/>STAGE_MAIN estimate<br/>mock or YOLO]
+    end
+
+    subgraph Ingest["Producer (Python 3.11)"]
+        V[validation.py<br/>contract v1]
+        DW[dual_writer.py]
+        SP[(spool/<br/>s3 + kafka)]
+    end
+
+    G & F & P --> V
+    C --> V
+    V -- valid --> DW
+    V -- invalid + reason code --> DLQ[[Kafka eventguard-dlq]]
+    DW <--> SP
+    DW -- every event --> K[[Kafka eventguard-events<br/>3 partitions, 7-day retention]]
+    DW -- every event, batched JSONL --> S3[(S3 raw/events/<br/>dt=YYYY-MM-DD/hr=HH/)]
+
+    subgraph Speed["Speed layer"]
+        SS[stream_job.py<br/>Spark Structured Streaming<br/>watermark 2 min, dedupe,<br/>1-min tumbling windows]
+    end
+    subgraph Batch["Batch layer"]
+        SCH[scheduler.py<br/>hourly + on demand] --> BJ[batch_job.py<br/>Spark batch<br/>exact dedupe, same aggregate()]
+    end
+
+    K --> SS
+    DLQ --> SS
+    S3 --> BJ
+
+    subgraph Serving["Serving layer (PostgreSQL 15.7)"]
+        SA[(speed_aggregates)]
+        BA[(batch_aggregates)]
+        MB[(merge_boundary)]
+        Q[(quality_metrics<br/>rejected_events<br/>processing_runs)]
+        AL[(alerts)]
+        MV{{v_aggregates_merged<br/>+ v_zone_occupancy, v_live_alerts,<br/>v_batch_speed_correction, ...}}
+    end
+
+    SS -- upsert --> SA
+    SS --> Q
+    BJ -- replace range in 1 txn --> BA
+    BJ -- advance --> MB
+    BJ --> Q
+    SA & BA & MB --> MV
+    MV --> AL
+    MV -- bi_reader, read-only --> SU[Apache Superset 4.0.2<br/>auto-refresh 10 s]

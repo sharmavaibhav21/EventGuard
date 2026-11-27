@@ -1,0 +1,312 @@
+# EventGuard: Lambda architecture on one host.
+#   producer -> Kafka (speed path) + S3 (batch path)
+#   stream-job (Spark Structured Streaming) -> Postgres speed_aggregates
+#   batch-scheduler (Spark batch, from S3)  -> Postgres batch_aggregates + merge_boundary
+#   superset reads only the merged v_* views
+#
+# Only Superset is published on all interfaces (restrict it with the EC2 security group to
+# your IP). Everything else binds to 127.0.0.1 and is reached through an SSH tunnel.
+# Profiles: "local-s3" adds SeaweedFS (S3-compatible) instead of AWS S3; "cv" adds the Main Stage CV adapter
+# (mock mode); "test" adds the pytest runner. Set COMPOSE_PROFILES in .env.
+name: eventguard
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-s3-env: &s3-env
+  S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET in .env}
+  S3_PREFIX: ${S3_PREFIX:-raw/events}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+
+x-pg-dsn: &pg-dsn postgresql://${POSTGRES_USER:-eventguard}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-eventguard}
+
+x-spark: &spark
+  image: eventguard-spark:1.0.0   # built once by stream-job (shared by batch-scheduler, tests)
+  pull_policy: never              # local image: never look for it on Docker Hub
+  logging: *logging
+  depends_on:
+    postgres: { condition: service_healthy }
+    kafka-init: { condition: service_completed_successfully }
+
+services:
+  kafka:
+    image: apache/kafka:3.7.1
+    hostname: kafka
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:-eGc8sYxKRFqAYw0xXhDlKg}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx768m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    ports:
+      - "127.0.0.1:${KAFKA_HOST_PORT:-29092}:29092"   # external listener: SSH tunnel only
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+      start_period: 20s
+    mem_limit: 1g
+
+  kafka-init:
+    image: apache/kafka:3.7.1
+    logging: *logging
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        K=/opt/kafka/bin; B=kafka:9092
+        for t in eventguard-events eventguard-dlq; do
+          $$K/kafka-topics.sh --bootstrap-server $$B --create --if-not-exists --topic $$t \
+            --partitions 3 --replication-factor 1 --config retention.ms=604800000
+          # enforce retention even if the topic already existed
+          $$K/kafka-configs.sh --bootstrap-server $$B --alter --entity-type topics --entity-name $$t \
+            --add-config retention.ms=604800000
+        done
+        $$K/kafka-topics.sh --bootstrap-server $$B --describe --topic eventguard-events
+    restart: "no"
+
+  postgres:
+    image: postgres:15.7
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-eventguard}
+      POSTGRES_USER: ${POSTGRES_USER:-eventguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      SUPERSET_DB_PASSWORD: ${SUPERSET_DB_PASSWORD:?set SUPERSET_DB_PASSWORD}
+      BI_READER_PASSWORD: ${BI_READER_PASSWORD:?set BI_READER_PASSWORD}
+      TZ: UTC
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=100", "-c", "timezone=UTC"]
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5432}:5432"
+    healthcheck:
+      # over TCP: the temporary server that runs db/init/* listens on the socket only, so
+      # this stays unhealthy until the real server is up and dependants won't race it
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 1g
+
+  local-s3:
+    # S3-compatible stand-in for OFFLINE development only (profile local-s3). Production = AWS S3.
+    image: chrislusf/seaweedfs:3.68
+    profiles: ["local-s3"]
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      LOCAL_S3_ACCESS_KEY: ${LOCAL_S3_ACCESS_KEY:-eventguard}
+      LOCAL_S3_SECRET_KEY: ${LOCAL_S3_SECRET_KEY:?set LOCAL_S3_SECRET_KEY}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        printf '{"identities":[{"name":"eventguard","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","Write","List","Tagging"]}]}' \
+          "$$LOCAL_S3_ACCESS_KEY" "$$LOCAL_S3_SECRET_KEY" > /tmp/s3.json
+        exec weed server -dir=/data -s3 -s3.port=8333 -s3.config=/tmp/s3.json -volume.max=0 -master.volumeSizeLimitMB=512
+    volumes:
+      - local-s3-data:/data
+    ports:
+      - "127.0.0.1:${LOCAL_S3_HOST_PORT:-8333}:8333"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && nc -z 127.0.0.1 8333"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 512m
+
+  local-s3-init:
+    image: eventguard-producer:1.0.0   # built by the producer service
+    pull_policy: never
+    profiles: ["local-s3"]
+    logging: *logging
+    depends_on:
+      local-s3: { condition: service_healthy }
+    environment:
+      <<: *s3-env
+    command:
+      - python
+      - -c
+      - |
+        import os, time, boto3
+        s3 = boto3.client("s3", endpoint_url=os.environ["S3_ENDPOINT_URL"], region_name=os.environ["AWS_REGION"])
+        for attempt in range(30):
+            try:
+                if os.environ["S3_BUCKET"] not in [b["Name"] for b in s3.list_buckets().get("Buckets", [])]:
+                    s3.create_bucket(Bucket=os.environ["S3_BUCKET"])
+                print("bucket ready:", os.environ["S3_BUCKET"]); break
+            except Exception as exc:
+                print("waiting for local S3:", exc); time.sleep(2)
+        else:
+            raise SystemExit("local S3 not reachable")
+    restart: "no"
+
+  producer:
+    image: eventguard-producer:1.0.0
+    build: { context: ., dockerfile: producer/Dockerfile }
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+      local-s3-init: { condition: service_completed_successfully, required: false }
+    environment:
+      <<: *s3-env
+      PG_DSN: *pg-dsn
+      KAFKA_BOOTSTRAP: kafka:9092
+      TOPIC: eventguard-events
+      DLQ_TOPIC: eventguard-dlq
+      SPOOL_DIR: /data/spool/producer
+      PRODUCER_ID: ${PRODUCER_ID:-producer-01}
+      VENUE_ID: ${VENUE_ID:-VENUE_01}
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-50}
+      DUPLICATE_RATE: ${DUPLICATE_RATE:-0.02}
+      LATE_EVENT_RATE: ${LATE_EVENT_RATE:-0.01}
+      OUT_OF_ORDER_RATE: ${OUT_OF_ORDER_RATE:-0.05}
+      INVALID_RATE: ${INVALID_RATE:-0.01}
+      MAX_LATENESS_SECONDS: ${MAX_LATENESS_SECONDS:-600}
+      WATERMARK_SECONDS: ${WATERMARK_SECONDS:-120}
+      SHOW_START_OFFSET_MIN: ${SHOW_START_OFFSET_MIN:-10}
+      SHOW_DURATION_MIN: ${SHOW_DURATION_MIN:-40}
+      S3_FLUSH_SECONDS: ${S3_FLUSH_SECONDS:-60}
+      S3_FLUSH_MAX_EVENTS: ${S3_FLUSH_MAX_EVENTS:-5000}
+      SEED: ${SEED:-}
+    volumes:
+      - ./data/spool:/data/spool
+    stop_grace_period: 45s   # time to drain Kafka and upload the last S3 files
+    mem_limit: 384m
+
+  cv-adapter:
+    image: eventguard-producer:1.0.0   # built by the producer service
+    pull_policy: never
+    profiles: ["cv"]
+    restart: unless-stopped
+    logging: *logging
+    command: ["python", "-m", "cv_adapter.video_processor", "--mock"]
+    depends_on:
+      producer: { condition: service_started }
+    environment:
+      <<: *s3-env
+      PG_DSN: *pg-dsn
+      KAFKA_BOOTSTRAP: kafka:9092
+      TOPIC: eventguard-events
+      DLQ_TOPIC: eventguard-dlq
+      SPOOL_DIR: /data/spool/cv
+      PRODUCER_ID: cv-adapter-01
+      VENUE_ID: ${VENUE_ID:-VENUE_01}
+      CV_SAMPLE_SECONDS: ${CV_SAMPLE_SECONDS:-5}
+    volumes:
+      - ./data/spool:/data/spool
+    stop_grace_period: 45s
+    mem_limit: 256m
+
+  stream-job:
+    <<: *spark
+    build: { context: ., dockerfile: jobs/Dockerfile }
+    restart: unless-stopped
+    command: ["spark-submit", "--master", "local[2]", "--driver-memory", "${STREAM_DRIVER_MEMORY:-1536m}",
+              "--conf", "spark.ui.port=4040", "jobs/stream_job.py"]
+    environment:
+      PG_DSN: *pg-dsn
+      KAFKA_BOOTSTRAP: kafka:9092
+      TOPIC: eventguard-events
+      DLQ_TOPIC: eventguard-dlq
+      CHECKPOINT_DIR: /data/checkpoints
+      WINDOW_DURATION: ${WINDOW_DURATION:-1 minute}
+      WATERMARK_DELAY: ${WATERMARK_DELAY:-2 minutes}
+      WATERMARK_SECONDS: ${WATERMARK_SECONDS:-120}
+      STREAM_TRIGGER: ${STREAM_TRIGGER:-10 seconds}
+    volumes:
+      - ./data/checkpoints:/data/checkpoints
+    ports:
+      - "127.0.0.1:${SPARK_STREAM_UI_HOST_PORT:-4040}:4040"
+    stop_grace_period: 30s
+    mem_limit: 2560m
+
+  batch-scheduler:
+    <<: *spark
+    restart: unless-stopped
+    command: ["python", "-m", "scheduler.scheduler"]
+    environment:
+      <<: *s3-env
+      PG_DSN: *pg-dsn
+      WINDOW_DURATION: ${WINDOW_DURATION:-1 minute}
+      BATCH_INTERVAL_SECONDS: ${BATCH_INTERVAL_SECONDS:-3600}
+      BATCH_FIRST_DELAY_SECONDS: ${BATCH_FIRST_DELAY_SECONDS:-120}
+      BATCH_ALIGN_MINUTES: ${BATCH_ALIGN_MINUTES:-60}
+      BATCH_SAFETY_LAG_SECONDS: ${BATCH_SAFETY_LAG_SECONDS:-300}
+      BATCH_LOOKBACK_MINUTES: ${BATCH_LOOKBACK_MINUTES:-180}
+      BATCH_INITIAL_LOOKBACK_MINUTES: ${BATCH_INITIAL_LOOKBACK_MINUTES:-1440}
+      BATCH_DRIVER_MEMORY: ${BATCH_DRIVER_MEMORY:-1536m}
+      BATCH_RETRY_SECONDS: ${BATCH_RETRY_SECONDS:-60}
+    ports:
+      - "127.0.0.1:${SPARK_BATCH_UI_HOST_PORT:-4041}:4040"
+    mem_limit: 2560m
+
+  superset:
+    image: eventguard-superset:1.0.0
+    build: { context: ., dockerfile: superset/Dockerfile }
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?set SUPERSET_SECRET_KEY}
+      SUPERSET_DB_URI: postgresql+psycopg2://superset:${SUPERSET_DB_PASSWORD}@postgres:5432/superset
+      BI_READER_URI: postgresql+psycopg2://bi_reader:${BI_READER_PASSWORD}@postgres:5432/${POSTGRES_DB:-eventguard}
+      SUPERSET_ADMIN_USER: ${SUPERSET_ADMIN_USER:-admin}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?set SUPERSET_ADMIN_PASSWORD}
+    volumes:
+      - superset-home:/app/superset_home
+    ports:
+      - "${SUPERSET_BIND:-0.0.0.0}:${SUPERSET_HOST_PORT:-8088}:8088"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8088/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    mem_limit: 1536m
+
+  tests:
+    <<: *spark
+    profiles: ["test"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    command: ["pytest"]
+    environment:
+      TEST_PG_DSN: *pg-dsn
+    restart: "no"
+
+volumes:
+  kafka-data:
+  pg-data:
+  local-s3-data:
+  superset-home:

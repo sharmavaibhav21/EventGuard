@@ -1,0 +1,9 @@
+flowchart LR
+    subgraph Timeline["Event time (UTC, 1-minute windows)"]
+        direction LR
+        A["10:00 ... 10:59<br/>covered by batch<br/>(coverage_start .. boundary)"] --> B["merge_boundary = 11:00"] --> C["11:00 ... now<br/>not yet batch-processed"]
+    end
+    A -. served from .-> BA[(batch_aggregates)]
+    C -. served from .-> SA[(speed_aggregates)]
+    BA --> M{{v_aggregates_merged}}
+    SA --> M
